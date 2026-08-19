@@ -38,6 +38,9 @@ const BUILTIN_PERMISSIONS = [
   { key: 'brand.write',      description: 'Create/edit/delete brands',     resource: 'brand',   level: 'write' },
   { key: 'tank.read',        description: 'View a device\'s tank & alarm settings',    resource: 'tank', level: 'read' },
   { key: 'tank.write',       description: 'Edit a device\'s tank & alarm settings',    resource: 'tank', level: 'write' },
+  { key: 'register.read',    description: 'View the register catalog & live values',   resource: 'register', level: 'read' },
+  { key: 'register.write',   description: 'Add/edit/delete register definitions',      resource: 'register', level: 'write' },
+  { key: 'page.edit',        description: 'Build/edit page layouts (visual editor)',   resource: 'page', level: 'write' },
 
   // Dashboard (home page) — one permission per card/section, so an admin can
   // show or hide individual dashboard cards per role from the Permissions page,
@@ -50,6 +53,7 @@ const BUILTIN_PERMISSIONS = [
   { key: 'dashboard.scada_promo',  description: 'View the "Create Your Dashboard" promo card',  resource: 'dashboard', level: 'read' },
   { key: 'dashboard.stat_cards',   description: 'View the dashboard stat cards row',            resource: 'dashboard', level: 'read' },
   { key: 'dashboard.quick_access', description: 'View the dashboard Quick Access section',      resource: 'dashboard', level: 'read' },
+  { key: 'dashboard.edit',         description: 'Add/edit/remove/rearrange dashboard widgets',  resource: 'dashboard', level: 'write' },
 ];
 
 // ── Built-in system roles + the permission keys each one holds ───────────────
@@ -70,7 +74,7 @@ const SYSTEM_ROLES = [
     permissions: [
       'device.read', 'device.connect', 'device.control', 'device.start', 'device.stop',
       'fuel.read', 'alarm.read', 'project.read', 'location.read', 'settings.read',
-      'datakom.read', 'brand.read', 'tank.read',
+      'datakom.read', 'brand.read', 'tank.read', 'register.read',
       'dashboard.health', 'dashboard.alarms', 'dashboard.run_history', 'dashboard.fuel',
       'dashboard.device_map', 'dashboard.scada_promo', 'dashboard.stat_cards', 'dashboard.quick_access',
     ],
