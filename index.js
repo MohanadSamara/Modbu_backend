@@ -33,7 +33,21 @@ function targetFromReq(req) {
   const port = req.query.port ? parseInt(req.query.port) : undefined;
   return { deviceId, ip, port };
 }
-const { initPool, closePool, getConnection, logDeviceAction, logFuelReading, getConsumptionRate, getFuelHistory, getEventTimes, checkFuelAlarms, ensureAlarmsTable, getActiveAlarms, acknowledgeAlarm, ensureSnoozeTable, getActiveSnoozes, setSnooze, ensureDatakomNodeNamesTable, getDatakomNodeNames, setDatakomNodeName, ensureDatakomNodeContainersTable, getDatakomNodeContainers, setDatakomNodeContainer, ensureProjectParentColumn, projectParentWouldCycle, ensurePageContentTable, getPageContent, savePageContent, ensureSettingsTables, ensureRbacSeed, ensureUiElementCatalog, ensureDatakomSyncTables, getSystemSetting, setSystemSetting } = require('./db');
+
+// Parse a body value to an integer, or null for empty/blank/non-numeric input
+// (used by register CRUD where address fields are optional).
+function intOrNull(v) {
+  if (v === '' || v === null || v === undefined) return null;
+  const n = parseInt(v);
+  return Number.isInteger(n) ? n : null;
+}
+
+// A register's data_size must be one of exactly these three shapes; anything
+// else falls back to '16bit' rather than writing garbage into the column.
+function registerDataSize(v) {
+  return v === '32bit' || v === 'bitfield' ? v : '16bit';
+}
+const { initPool, closePool, getConnection, logDeviceAction, logFuelReading, getConsumptionRate, getFuelHistory, getEventTimes, checkFuelAlarms, ensureAlarmsTable, insertAlarm, getActiveAlarms, acknowledgeAlarm, ensureSnoozeTable, getActiveSnoozes, setSnooze, ensureDatakomNodeNamesTable, getDatakomNodeNames, setDatakomNodeName, ensureDatakomNodeContainersTable, getDatakomNodeContainers, setDatakomNodeContainer, ensureProjectParentColumn, ensureDeviceContactColumns, ensureDeviceActionsFuelColumn, projectParentWouldCycle, ensurePageContentTable, ensureDashboardWidgetsTable, ensureRegistersTable, ensureRegisterBitfieldColumns, ensureRegistersSeed, ensureRegistersTopUp, ensurePageLayoutsTable, getPageLayout, savePageLayout, getPageContent, savePageContent, ensureSettingsTables, ensureRbacSeed, ensureUiElementCatalog, ensurePermissionElementLevels, ensureDatakomSyncTables, getSystemSetting, setSystemSetting } = require('./db');
 // Datakom cloud→DB sync job: materialises the Rainbow tree as editable
 // projects/locations/devices rows (see datakom-sync.js).
 const datakomSync = require('./datakom-sync');
@@ -292,43 +306,243 @@ app.get('/api/modbus/session', authenticate, requirePermission('device.read'), (
   res.json(session);
 });
 
-// Real register snapshot for a connected device. Replaces the old hardcoded
-// stub: reads live fuel + GPS off the device and returns them in the
-// register-list shape the frontend expects. Requires ?device_id= (or ?ip=)
-// and an active connection, mirroring /api/modbus/fuel.
-app.get('/api/registers', authenticate, requirePermission('device.read'), async (req, res) => {
-  const target = targetFromReq(req);
-  if (!isConnected(target)) {
-    return res.status(503).json({
-      error: 'Modbus device unavailable',
-      detail: 'No active connection to this device. Connect it to read registers.',
-      code: 'MODBUS_UNAVAILABLE',
-    });
-  }
+// ── Register catalog (Registers page) ─────────────────────────────────────
+// DB-backed, user-editable register map. Live values resolve on either
+// carrier: Modbus holding register (by modbus_address) or the Datakom cloud
+// feed (by datakom_address), since the two use different address spaces.
+
+// GET /api/registers — the catalog (definitions only, no live values).
+app.get('/api/registers', authenticate, requirePermission('register.read'), async (req, res) => {
   try {
-    const t = await readTelemetry(target);
-    if (!t) return res.status(502).json({ error: 'Register read failed', code: 'MODBUS_READ_FAILED' });
-    const ts = t.readAt || new Date().toISOString();
-    // Engine/analog block + RPM + battery (manual p.13), then GPS (p.14).
-    const registers = [
-      { id: '10361', name: 'Oil Pressure',    value: t.oilPressure,    unit: 'bar', type: 'holding', timestamp: ts },
-      { id: '10362', name: 'Engine Temp',     value: t.engineTemp,     unit: '°C',  type: 'holding', timestamp: ts },
-      { id: '10363', name: 'Fuel Level',      value: t.fuel,           unit: '%',   type: 'holding', timestamp: ts },
-      { id: '10364', name: 'Oil Temp',        value: t.oilTemp,        unit: '°C',  type: 'holding', timestamp: ts },
-      { id: '10365', name: 'Canopy Temp',     value: t.canopyTemp,     unit: '°C',  type: 'holding', timestamp: ts },
-      { id: '10366', name: 'Ambient Temp',    value: t.ambientTemp,    unit: '°C',  type: 'holding', timestamp: ts },
-      { id: '10376', name: 'Engine RPM',      value: t.rpm,            unit: 'rpm', type: 'holding', timestamp: ts },
-      { id: '10385', name: 'Battery Voltage', value: t.batteryVoltage, unit: 'V',   type: 'holding', timestamp: ts },
-    ];
-    if (t.gps) {
-      registers.push(
-        { id: '10594', name: 'Latitude',  value: t.gps.latitude,  unit: '°', type: 'holding', timestamp: ts },
-        { id: '10596', name: 'Longitude', value: t.gps.longitude, unit: '°', type: 'holding', timestamp: ts },
-        { id: '10598', name: 'Altitude',  value: t.gps.altitude,  unit: 'm', type: 'holding', timestamp: ts },
-      );
-    }
-    res.json(registers);
+    const rows = await query(
+      `SELECT register_id, name, modbus_address, datakom_address, data_size, signed,
+              scale, unit, access, category, description, sort_order, enabled,
+              word_count, bit_labels
+         FROM registers
+        ORDER BY sort_order, register_id`
+    );
+    res.json(rows);
   } catch (e) {
+    console.error('GET /api/registers error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/registers', authenticate, requirePermission('register.write'), async (req, res) => {
+  const b = req.body || {};
+  const name = String(b.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'name is required' });
+  try {
+    const result = await execute(
+      `INSERT INTO registers
+         (name, modbus_address, datakom_address, data_size, signed, scale, unit, access, category, description, sort_order, enabled, word_count, bit_labels, created_by, updated_by)
+       VALUES
+         (:name, :modbus_address, :datakom_address, :data_size, :signed, :scale, :unit, :access, :category, :description, :sort_order, :enabled, :word_count, :bit_labels, :userId, :userId)
+       RETURNING register_id`,
+      {
+        name,
+        modbus_address: intOrNull(b.modbus_address),
+        datakom_address: intOrNull(b.datakom_address),
+        data_size: registerDataSize(b.data_size),
+        signed: !!b.signed,
+        scale: Number.isFinite(Number(b.scale)) && Number(b.scale) !== 0 ? Number(b.scale) : 1,
+        unit: b.unit ? String(b.unit) : null,
+        access: b.access === 'RW' ? 'RW' : 'R',
+        category: b.category ? String(b.category) : null,
+        description: b.description ? String(b.description) : null,
+        sort_order: Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : 0,
+        enabled: b.enabled === undefined ? true : !!b.enabled,
+        word_count: intOrNull(b.word_count),
+        bit_labels: b.bit_labels && typeof b.bit_labels === 'object' ? b.bit_labels : null,
+        userId: req.user?.id ?? null,
+      }
+    );
+    res.status(201).json({ success: true, register_id: result.rows?.[0]?.REGISTER_ID ?? null });
+  } catch (e) {
+    console.error('POST /api/registers error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.put('/api/registers/:id', authenticate, requirePermission('register.write'), async (req, res) => {
+  const id = parseInt(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid register id' });
+  const b = req.body || {};
+  const updates = ['updated_at = NOW()', 'updated_by = :userId'];
+  const binds = { id, userId: req.user?.id ?? null };
+  const setField = (col, key, transform) => {
+    if (b[key] !== undefined) { updates.push(`${col} = :${key}`); binds[key] = transform ? transform(b[key]) : b[key]; }
+  };
+  if (b.name !== undefined) {
+    const nm = String(b.name).trim();
+    if (!nm) return res.status(400).json({ error: 'name cannot be empty' });
+    updates.push('name = :name'); binds.name = nm;
+  }
+  setField('modbus_address', 'modbus_address', intOrNull);
+  setField('datakom_address', 'datakom_address', intOrNull);
+  setField('data_size', 'data_size', registerDataSize);
+  setField('signed', 'signed', (v) => !!v);
+  setField('scale', 'scale', (v) => (Number.isFinite(Number(v)) && Number(v) !== 0 ? Number(v) : 1));
+  setField('unit', 'unit', (v) => (v === '' || v == null ? null : String(v)));
+  setField('access', 'access', (v) => (v === 'RW' ? 'RW' : 'R'));
+  setField('category', 'category', (v) => (v === '' || v == null ? null : String(v)));
+  setField('description', 'description', (v) => (v === '' || v == null ? null : String(v)));
+  setField('sort_order', 'sort_order', (v) => (Number.isFinite(Number(v)) ? Number(v) : 0));
+  setField('enabled', 'enabled', (v) => !!v);
+  setField('word_count', 'word_count', intOrNull);
+  // bit_labels is intentionally NOT patchable via the ordinary edit form (no UI
+  // for hand-editing a 100+ entry bit map) — omit it from the request body and
+  // it's left untouched, same as any other field the client doesn't send.
+  setField('bit_labels', 'bit_labels', (v) => (v && typeof v === 'object' ? v : null));
+
+  try {
+    const result = await execute(
+      `UPDATE registers SET ${updates.join(', ')} WHERE register_id = :id`,
+      binds
+    );
+    if ((result.rowsAffected || 0) === 0) return res.status(404).json({ error: 'Register not found' });
+    res.json({ success: true, updated: id });
+  } catch (e) {
+    console.error('PUT /api/registers/:id error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.delete('/api/registers/:id', authenticate, requirePermission('register.write'), async (req, res) => {
+  const id = parseInt(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid register id' });
+  try {
+    const result = await execute(`DELETE FROM registers WHERE register_id = :id`, { id });
+    if ((result.rowsAffected || 0) === 0) return res.status(404).json({ error: 'Register not found' });
+    res.json({ success: true, deleted: id });
+  } catch (e) {
+    console.error('DELETE /api/registers/:id error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Decode a raw holding-register block into a scaled number. `words` is the
+// array of 16-bit register values (1 for 16bit, 2 for 32bit high-word-first).
+function decodeRegisterValue(words, { data_size, signed, scale }) {
+  if (!Array.isArray(words) || words.length === 0) return null;
+  let raw;
+  if (data_size === '32bit') {
+    if (words.length < 2) return null;
+    raw = (words[0] * 65536) + words[1];           // high word first (manual p.9)
+    if (signed && raw >= 0x80000000) raw -= 0x100000000;
+  } else {
+    raw = words[0];
+    if (signed && raw > 0x7fff) raw -= 0x10000;
+  }
+  const s = Number(scale) || 1;
+  return raw / s;
+}
+
+// Decode a 256-bit (or however many registers) alarm block into the list of
+// SET bit names. `words` is the raw register array (index 0 = lowest 16
+// bits, per the manual's bit-array convention: LSB of word 0 is bit_0, MSB of
+// word 0 is bit_15, LSB of word 1 is bit_16, etc). Unlabeled bits that come
+// back set still show up, just as "Bit N", so nothing active is ever hidden.
+function decodeBitfield(words, bitLabels) {
+  if (!Array.isArray(words) || words.length === 0) return [];
+  const labels = bitLabels || {};
+  const active = [];
+  for (let wordIdx = 0; wordIdx < words.length; wordIdx++) {
+    const word = words[wordIdx];
+    for (let bit = 0; bit < 16; bit++) {
+      if ((word >> bit) & 1) {
+        const globalBit = wordIdx * 16 + bit;
+        active.push(labels[globalBit] || `Bit ${globalBit}`);
+      }
+    }
+  }
+  return active;
+}
+
+// Datakom's cloud feed already parses its own alarm bits into named strings
+// (reading.alarms = { ShutDown:[...], LoadDump:[...], Warning:[...] } — see
+// ingestCloudAlarms) rather than exposing a raw bitfield address, so a
+// bitfield register on a cloud device is resolved by matching its NAME to one
+// of those three categories and returning that array directly, instead of
+// trying to find a raw address that doesn't exist in the cloud protocol.
+function datakomAlarmCategoryFor(registerName) {
+  const n = String(registerName || '').toLowerCase();
+  if (n.includes('shutdown')) return 'ShutDown';
+  if (n.includes('loaddump')) return 'LoadDump';
+  if (n.includes('warning')) return 'Warning';
+  return null;
+}
+
+// GET /api/registers/live?device_id=X — current value per register for one
+// device, resolved from whichever carrier is available. Never throws per row:
+// unresolved registers come back with value:null, source:null.
+app.get('/api/registers/live', authenticate, requirePermission('register.read'), async (req, res) => {
+  const deviceId = req.query.device_id ? parseInt(req.query.device_id) : null;
+  const target = targetFromReq(req);
+  try {
+    const regs = await query(
+      `SELECT register_id, name, modbus_address, datakom_address, data_size, signed, scale, unit, word_count, bit_labels
+         FROM registers WHERE enabled = true ORDER BY sort_order, register_id`
+    );
+    const readAt = new Date().toISOString();
+
+    // Prefer a live Modbus connection; else fall back to the Datakom cloud feed.
+    const modbusUp = isConnected(target);
+    let cloudByAddr = null;
+    let cloudReading = null;
+    if (!modbusUp && deviceId != null) {
+      const did = _deviceIdToDid.get(Number(deviceId));
+      const dkAdapter = brandAdapters.getAdapter('datakom');
+      if (did != null && dkAdapter?.isReady?.()) {
+        cloudReading = dkAdapter.getReading(did)?.reading || null;
+        if (cloudReading?.values) {
+          cloudByAddr = new Map();
+          for (const v of Object.values(cloudReading.values)) {
+            if (v && v.addr != null) cloudByAddr.set(Number(v.addr), v);
+          }
+        }
+      }
+    }
+
+    const out = [];
+    for (const r of regs) {
+      let value = null;
+      let source = null;
+
+      if (r.DATA_SIZE === 'bitfield') {
+        if (modbusUp && r.MODBUS_ADDRESS != null) {
+          const count = r.WORD_COUNT || 16;
+          const block = await readRegisters(target, r.MODBUS_ADDRESS, count).catch(() => null);
+          if (block?.values) { value = decodeBitfield(block.values, r.BIT_LABELS); source = 'modbus'; }
+        } else if (cloudReading?.alarms) {
+          const category = datakomAlarmCategoryFor(r.NAME);
+          if (category) { value = (cloudReading.alarms[category] || []).map((m) => String(m).trim()); source = 'datakom'; }
+        }
+      } else if (modbusUp && r.MODBUS_ADDRESS != null) {
+        const count = r.DATA_SIZE === '32bit' ? 2 : 1;
+        const block = await readRegisters(target, r.MODBUS_ADDRESS, count).catch(() => null);
+        if (block?.values) {
+          value = decodeRegisterValue(block.values, { data_size: r.DATA_SIZE, signed: r.SIGNED, scale: r.SCALE });
+          source = 'modbus';
+        }
+      } else if (cloudByAddr && r.DATAKOM_ADDRESS != null) {
+        const hit = cloudByAddr.get(Number(r.DATAKOM_ADDRESS));
+        if (hit && hit.value != null) { value = hit.value; source = 'datakom'; }
+      }
+
+      out.push({
+        register_id: r.REGISTER_ID,
+        name: r.NAME,
+        unit: r.UNIT,
+        address: modbusUp ? r.MODBUS_ADDRESS : r.DATAKOM_ADDRESS,
+        value: Number.isFinite(value) ? Math.round(value * 1000) / 1000 : value,
+        source,
+        readAt,
+      });
+    }
+    res.json(out);
+  } catch (e) {
+    console.error('GET /api/registers/live error:', e.message);
     res.status(500).json({ error: e.message });
   }
 });
@@ -380,6 +594,131 @@ app.get('/api/stats', authenticate, requirePermission('device.read'), async (req
   } catch (e) {
     console.error('GET /api/stats error:', e.message);
     res.status(500).json({ error: e.message });
+  }
+});
+
+// ── Superset dashboard data (real charts, not a screenshot or a live embed) ──
+// Fetches whatever charts currently sit on the "Modbus Fleet Analytics"
+// dashboard — data only, via Superset's query API — and hands them to the
+// frontend to render as actual recharts components. Nothing here is
+// hardcoded per chart: which charts exist, their type, and their data all
+// come from Superset itself each time this is called, so adding/editing a
+// chart in Superset is what makes it "show up" — no code change needed here.
+const SUPERSET_URL = process.env.SUPERSET_URL || '';
+const SUPERSET_ADMIN_USER = process.env.SUPERSET_ADMIN_USER || '';
+const SUPERSET_ADMIN_PASSWORD = process.env.SUPERSET_ADMIN_PASSWORD || '';
+const SUPERSET_DASHBOARD_ID = process.env.SUPERSET_DASHBOARD_ID || '';
+
+function supersetConfigured() {
+  return !!(SUPERSET_URL && SUPERSET_ADMIN_USER && SUPERSET_ADMIN_PASSWORD && SUPERSET_DASHBOARD_ID);
+}
+
+async function supersetLogin() {
+  const r = await fetch(`${SUPERSET_URL}/api/v1/security/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: SUPERSET_ADMIN_USER, password: SUPERSET_ADMIN_PASSWORD, provider: 'db', refresh: true }),
+  });
+  if (!r.ok) throw new Error(`Superset login failed: ${r.status}`);
+  return (await r.json()).access_token;
+}
+
+// Runs one chart's query and reshapes the result into a small, generic
+// {kind, ...} payload the frontend can render without knowing the chart by
+// name. `kind` is derived from shape, not from a hardcoded chart-id map:
+//   'table'      — chart.viz_type === 'table': columns + rows as-is.
+//   'timeseries' — the chart has an x_axis (time) field: rows are pivoted
+//                  from Superset's long format (one row per bucket-per-series)
+//                  into wide format (one row per bucket, one key per series).
+//   'categorical'— everything else: already one row per dimension value.
+async function fetchSupersetChartPayload(token, chartId) {
+  const chartRes = await fetch(`${SUPERSET_URL}/api/v1/chart/${chartId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!chartRes.ok) return null;
+  const chart = (await chartRes.json()).result;
+  const params = JSON.parse(chart.params || '{}');
+  // Every chart's params carries its own "<datasetId>__table" datasource
+  // string (set when the chart was created) — read it back instead of
+  // maintaining a separate chart→dataset map here.
+  const dsMatch = /^(\d+)__/.exec(params.datasource || '');
+  if (!dsMatch) return null;
+  const dsId = Number(dsMatch[1]);
+  const xAxis = params.x_axis || null;
+  const groupby = params.groupby || [];
+  const isTable = chart.viz_type === 'table';
+  const columns = isTable ? (params.all_columns || []) : [...(xAxis ? [xAxis] : []), ...groupby];
+
+  const query = {
+    datasource: { id: dsId, type: 'table' },
+    force: false,
+    queries: [{
+      columns,
+      metrics: isTable ? [] : (params.metrics || []),
+      orderby: [],
+      annotation_layers: [],
+      row_limit: params.row_limit || 1000,
+      time_range: params.time_range || 'No filter',
+      extras: params.time_grain_sqla ? { time_grain_sqla: params.time_grain_sqla } : {},
+      post_processing: [],
+      ...(xAxis ? { granularity: xAxis } : {}),
+    }],
+    form_data: { ...params, viz_type: chart.viz_type, datasource: `${dsId}__table` },
+    result_format: 'json',
+    result_type: 'full',
+  };
+  const dataRes = await fetch(`${SUPERSET_URL}/api/v1/chart/data`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(query),
+  });
+  if (!dataRes.ok) return null;
+  const result = (await dataRes.json()).result?.[0];
+  if (!result) return null;
+  const rows = result.data || [];
+
+  const metricLabel = (params.metrics || [])
+    .map((m) => (typeof m === 'string' ? m : m.label))
+    .filter(Boolean)[0] || null;
+
+  if (isTable) {
+    return { id: chart.id, name: chart.slice_name, vizType: chart.viz_type, kind: 'table', columns, rows };
+  }
+
+  if (xAxis) {
+    const seriesDim = groupby[0] || null;
+    const byX = new Map();
+    const seriesKeys = new Set();
+    for (const row of rows) {
+      const xVal = row[xAxis];
+      if (!byX.has(xVal)) byX.set(xVal, { [xAxis]: xVal });
+      const bucket = byX.get(xVal);
+      const seriesName = seriesDim ? String(row[seriesDim] ?? 'value') : (metricLabel || 'value');
+      bucket[seriesName] = row[metricLabel];
+      seriesKeys.add(seriesName);
+    }
+    const pivoted = [...byX.values()].sort((a, b) => a[xAxis] - b[xAxis]);
+    return { id: chart.id, name: chart.slice_name, vizType: chart.viz_type, kind: 'timeseries', xKey: xAxis, seriesKeys: [...seriesKeys], metricLabel, rows: pivoted };
+  }
+
+  return { id: chart.id, name: chart.slice_name, vizType: chart.viz_type, kind: 'categorical', xKey: groupby[0] || null, metricLabel, rows };
+}
+
+app.get('/api/superset/dashboard-charts', authenticate, requirePermission('alarm.read'), async (req, res) => {
+  if (!supersetConfigured()) return res.status(503).json({ error: 'Superset is not configured' });
+  try {
+    const token = await supersetLogin();
+    const listRes = await fetch(`${SUPERSET_URL}/api/v1/dashboard/${SUPERSET_DASHBOARD_ID}/charts`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!listRes.ok) throw new Error(`Failed to list dashboard charts: ${listRes.status}`);
+    const chartList = (await listRes.json()).result || [];
+
+    const charts = (await Promise.all(chartList.map((c) => fetchSupersetChartPayload(token, c.id)))).filter(Boolean);
+    res.json({ charts });
+  } catch (e) {
+    console.error('GET /api/superset/dashboard-charts error:', e.message);
+    res.status(502).json({ error: 'Failed to fetch Superset chart data' });
   }
 });
 
@@ -454,20 +793,57 @@ app.delete('/api/devices/:deviceId', authenticate, requirePermission('device.wri
 
 
 
-app.get('/api/device-actions', authenticate, requirePermission('alarm.read'), async (_, res) => {
+// Optional query filters (all optional, combine with AND):
+//   device_id  → one device
+//   type       → exact action_type match (e.g. START, STOP)
+//   from / to  → ISO timestamps, inclusive, applied to action_time
+//   limit      → caps the row count (max 5000). Omitted = unlimited, same as
+//                before this route took filters, so the Dashboard's 7-day
+//                run-hours calc (which reads every action with no limit)
+//                keeps working unchanged.
+// device is now the device's NAME (falls back to "Device <id>" for a row
+// whose device was since deleted) instead of the raw device_id — deviceId is
+// still included for anything that needs the exact id.
+app.get('/api/device-actions', authenticate, requirePermission('alarm.read'), async (req, res) => {
   const conn = await getConnection();
-  if (conn) {
-    try {
-const r = await conn.execute('SELECT * FROM device_actions ORDER BY action_id DESC');
-      res.json(r.rows.map(row => ({id: row.ACTION_ID, device: row.DEVICE_ID, type: row.ACTION_TYPE, time: row.ACTION_TIME || null})));
-    } catch (e) {
-      console.error('GET /api/device-actions error:', e.message);
-      res.status(500).json({ error: e.message });
-    } finally {
-      conn.close();
-    }
-  } else {
-    res.json([]);
+  if (!conn) return res.json([]);
+  try {
+    const deviceId = req.query.device_id ? parseInt(req.query.device_id) : null;
+    const type = req.query.type ? String(req.query.type).toUpperCase() : null;
+    const from = req.query.from || null;
+    const to = req.query.to || null;
+    const limit = req.query.limit ? Math.min(parseInt(req.query.limit) || 500, 5000) : null;
+
+    const binds = {};
+    let where = '';
+    if (Number.isInteger(deviceId)) { where += ' AND da.device_id = :deviceId'; binds.deviceId = deviceId; }
+    if (type) { where += ' AND da.action_type = :type'; binds.type = type; }
+    if (from) { where += ' AND da.action_time >= :from'; binds.from = from; }
+    if (to) { where += ' AND da.action_time <= :to'; binds.to = to; }
+    let limitClause = '';
+    if (limit) { limitClause = ' LIMIT :limit'; binds.limit = limit; }
+
+    const r = await conn.execute(
+      `SELECT da.action_id, da.device_id, d.device_name, da.action_type, da.action_time, da.fuel_level
+         FROM device_actions da
+         LEFT JOIN devices d ON d.device_id = da.device_id
+        WHERE 1=1${where}
+        ORDER BY da.action_id DESC${limitClause}`,
+      binds
+    );
+    res.json(r.rows.map(row => ({
+      id: row.ACTION_ID,
+      deviceId: row.DEVICE_ID,
+      device: row.DEVICE_NAME || `Device ${row.DEVICE_ID}`,
+      type: row.ACTION_TYPE,
+      time: row.ACTION_TIME || null,
+      fuelLevel: row.FUEL_LEVEL != null ? Number(row.FUEL_LEVEL) : null,
+    })));
+  } catch (e) {
+    console.error('GET /api/device-actions error:', e.message);
+    res.status(500).json({ error: e.message });
+  } finally {
+    conn.close();
   }
 });
 
@@ -751,8 +1127,87 @@ async function telemetryPollTick() {
         }
       })
     );
+
   } finally {
     _telemetryPolling = false;
+  }
+}
+
+// Datakom cloud alarm/fuel evaluation, on its OWN cadence independent of the
+// WebSocket-gated telemetry loop above — cloud devices push data to the adapter
+// continuously, so their alarms should be evaluated whether or not a browser is
+// currently watching. Cloud-linked devices with NO live Modbus connection never
+// hit the Modbus fuel path, so this is the only place their alarms fire.
+const CLOUD_TICK_MS = 15_000;
+let _cloudTicking = false;
+
+async function cloudDevicesTick() {
+  if (_cloudTicking) return;
+  const dkAdapter = brandAdapters.getAdapter('datakom');
+  if (!dkAdapter?.isReady?.()) return;
+  _cloudTicking = true;
+  try {
+    const modbusIds = new Set(
+      getSession().devices.filter((d) => d.connected && d.deviceId != null).map((d) => Number(d.deviceId))
+    );
+    for (const [deviceId, did] of _deviceIdToDid) {
+      if (did == null || modbusIds.has(Number(deviceId))) continue; // Modbus path owns it
+      const reading = dkAdapter.getReading(did)?.reading;
+      if (!reading) continue;
+      // (a) same fuel-threshold evaluation as Modbus, against the cloud fuel value
+      const fm = reading.metrics ? reading.metrics.fuelLevel : null;
+      const fuel = fm && fm.value != null && (fm.unit == null || /%/.test(String(fm.unit))) ? fm.value : null;
+      if (typeof fuel === 'number' && Number.isFinite(fuel)) _backgroundFuelWork(Number(deviceId), fuel);
+      // (b) the controller's own active alarm flags
+      await ingestCloudAlarms(Number(deviceId), reading);
+    }
+  } catch (e) {
+    console.error('[Cloud] alarm tick error:', e.message);
+  } finally {
+    _cloudTicking = false;
+  }
+}
+
+// The Datakom controller reports its own active alarms in the cloud feed:
+//   reading.alarms = { ShutDown: [...], LoadDump: [...], Warning: [...] }
+// Surface them in the same alarms table the dashboard reads. Cooldown is
+// enforced by checking the DB directly (see ingestCloudAlarms) rather than
+// in-memory state, so it survives a process restart without re-firing.
+const CLOUD_ALARM_COOLDOWN_MS = 5 * 60_000;
+
+async function ingestCloudAlarms(deviceId, reading) {
+  const a = reading && reading.alarms;
+  if (!a) return;
+  const active = [];
+  for (const m of (a.ShutDown || [])) active.push({ type: 'ALARM_DK_SHUTDOWN', severity: 'critical', message: String(m).trim() });
+  for (const m of (a.LoadDump || [])) active.push({ type: 'ALARM_DK_LOADDUMP', severity: 'critical', message: String(m).trim() });
+  for (const m of (a.Warning  || [])) active.push({ type: 'ALARM_DK_WARNING',  severity: 'warning',  message: String(m).trim() });
+
+  const now = Date.now();
+  for (const item of active) {
+    if (!item.message) continue;
+    try {
+      // Always check the DB for a recent alarm with this exact (device, type,
+      // message) before inserting — never trust in-memory state alone, since
+      // a process restart wipes any in-memory Map back to empty and would
+      // otherwise look identical to "never fired before", causing an
+      // immediate re-fire regardless of how recently it actually fired (this
+      // is what produced dozens of duplicate rows for one ongoing Datakom
+      // warning during dev restarts).
+      const recent = await query(
+        `SELECT triggered_at FROM alarms
+          WHERE device_id = :deviceId AND alarm_type = :type AND message = :message
+          ORDER BY triggered_at DESC LIMIT 1`,
+        { deviceId, type: item.type, message: item.message }
+      );
+      const lastAt = recent[0]?.TRIGGERED_AT ? new Date(recent[0].TRIGGERED_AT).getTime() : null;
+      if (lastAt != null && (now - lastAt) < CLOUD_ALARM_COOLDOWN_MS) continue; // still in cooldown
+
+      await insertAlarm(deviceId, { type: item.type, severity: item.severity, message: item.message });
+      console.warn(`[ALARM] device=${deviceId} ${item.type} — ${item.message} (Datakom cloud)`);
+    } catch (e) {
+      console.error('[ALARM] cloud ingest failed:', e.message);
+    }
   }
 }
 
@@ -1927,7 +2382,7 @@ app.get('/api/project-tree', authenticate, async (req, res) => {
 // Update /api/devices to support filters and location_id
 app.get('/api/devices', authenticate, async (req, res) => {
   const { location_id, project_id, status } = req.query;
-  let sql = `SELECT d.device_id as id, d.device_name as name, d.device_ip as ip, d.device_port as port, d.status, d.location_id, d.latitude, d.longitude, d.altitude, d.last_seen, d.brand_id, d.datakom_did, b.brand_name
+  let sql = `SELECT d.device_id as id, d.device_name as name, d.device_ip as ip, d.device_port as port, d.status, d.location_id, d.latitude, d.longitude, d.altitude, d.last_seen, d.brand_id, d.datakom_did, d.contact_name, d.contact_phone, d.contact_role, b.brand_name
                FROM devices d
                LEFT JOIN brands b ON b.brand_id = d.brand_id`;
   const binds = [];
@@ -1962,7 +2417,7 @@ app.get('/api/devices', authenticate, async (req, res) => {
 
 // Update POST /api/devices to support location_id
 app.post('/api/devices', authenticate, requirePermission('device.write'), requirePermissionIfBodyPresent('datakom_did', 'datakom.write'), async (req, res) => {
-  const { id, name, ip, port, status, location_id, latitude, longitude, brand_id, datakom_did } = req.body;
+  const { id, name, ip, port, status, location_id, latitude, longitude, brand_id, datakom_did, contact_name, contact_phone, contact_role } = req.body;
   console.log('POST devices body:', req.body);
   try {
     let device_id = parseInt(id);
@@ -2006,6 +2461,20 @@ app.post('/api/devices', authenticate, requirePermission('device.write'), requir
       columns.push('gps_updated_at');
       bindsObj.gps_updated_at = new Date(); // pg binds a JS Date to TIMESTAMP
     }
+    // Contact info for the person responsible for this device — always
+    // manually entered, Datakom cloud sync never sets these.
+    if (contact_name !== undefined && contact_name !== null && contact_name !== '') {
+      columns.push('contact_name');
+      bindsObj.contact_name = contact_name;
+    }
+    if (contact_phone !== undefined && contact_phone !== null && contact_phone !== '') {
+      columns.push('contact_phone');
+      bindsObj.contact_phone = contact_phone;
+    }
+    if (contact_role !== undefined && contact_role !== null && contact_role !== '') {
+      columns.push('contact_role');
+      bindsObj.contact_role = contact_role;
+    }
     const placeholders = columns.map(c => ':' + c).join(', ');
     const values = columns.map(c => `:${c}`).join(', ');
     await execute(
@@ -2023,7 +2492,7 @@ app.post('/api/devices', authenticate, requirePermission('device.write'), requir
 // Update PUT /api/devices/:id to support location_id
 app.put('/api/devices/:deviceId', authenticate, requirePermission('device.write'), requirePermissionIfBodyPresent('datakom_did', 'datakom.write'), async (req, res) => {
   const deviceId = parseInt(req.params.deviceId);
-  const { name, ip, port, status, location_id, latitude, longitude, last_seen, brand_id, datakom_did } = req.body;
+  const { name, ip, port, status, location_id, latitude, longitude, last_seen, brand_id, datakom_did, contact_name, contact_phone, contact_role } = req.body;
   // Partial update: only touch the columns actually present in the request, so
   // a coordinates-only save doesn't null out (or NaN) name/ip/port/status.
   const updates = [];
@@ -2083,6 +2552,20 @@ app.put('/api/devices/:deviceId', authenticate, requirePermission('device.write'
       updates.push('gps_updated_at = :gps_updated_at');
       bindsObj.gps_updated_at = new Date();
     }
+  }
+  // Contact info for the person responsible for this device. Empty string
+  // clears the field, same convention as ip/brand_id above.
+  if (contact_name !== undefined) {
+    updates.push('contact_name = :contact_name');
+    bindsObj.contact_name = contact_name === '' ? null : contact_name;
+  }
+  if (contact_phone !== undefined) {
+    updates.push('contact_phone = :contact_phone');
+    bindsObj.contact_phone = contact_phone === '' ? null : contact_phone;
+  }
+  if (contact_role !== undefined) {
+    updates.push('contact_role = :contact_role');
+    bindsObj.contact_role = contact_role === '' ? null : contact_role;
   }
 
   if (updates.length === 0) {
@@ -2783,6 +3266,178 @@ app.put('/api/page-content', authenticate, requirePermission('settings.write'), 
   }
 });
 
+// ── Visual page builder (page_layouts) ────────────────────────────────────
+// Full element-tree layouts (Wix/Webflow-style). GET is readable by any
+// authenticated user so the live page renders for everyone; PUT requires
+// page.edit so only builders can change a layout. The tree is stored/returned
+// verbatim — all tree logic lives in the frontend's src/lib/pageSchema.js.
+app.get('/api/page-layouts/:pageKey', authenticate, async (req, res) => {
+  const pageKey = String(req.params.pageKey || '').slice(0, 64);
+  if (!pageKey) return res.status(400).json({ error: 'pageKey required' });
+  try {
+    const layout = await getPageLayout(pageKey);
+    res.json({ pageKey, layout: layout ?? null });
+  } catch (e) {
+    console.error('GET /api/page-layouts error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.put('/api/page-layouts/:pageKey', authenticate, requirePermission('page.edit'), async (req, res) => {
+  const pageKey = String(req.params.pageKey || '').slice(0, 64);
+  if (!pageKey) return res.status(400).json({ error: 'pageKey required' });
+  const { layout } = req.body || {};
+  if (!layout || typeof layout !== 'object' || Array.isArray(layout)) {
+    return res.status(400).json({ error: 'layout tree object required' });
+  }
+  // Minimal shape guard: a layout must be a single root element with an id/type.
+  if (!layout.id || !layout.type) {
+    return res.status(400).json({ error: 'layout must be a root element with id and type' });
+  }
+  try {
+    const ok = await savePageLayout(pageKey, layout, req.user?.id ?? null);
+    if (!ok) return res.status(500).json({ error: 'Failed to save layout' });
+    res.json({ success: true, pageKey });
+  } catch (e) {
+    console.error('PUT /api/page-layouts error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ── Dashboard widget builder ─────────────────────────────────────────────
+// Structural drag-and-drop widgets (add/remove/rearrange/resize), distinct
+// from page-content above which only overrides text/style on existing
+// elements. See dashboard_widgets in docs/database.md.
+
+app.get('/api/dashboard-widgets', authenticate, async (req, res) => {
+  const pageKey = String(req.query.page_key || 'dashboard');
+  try {
+    const rows = await query(
+      `SELECT widget_id, page_key, widget_type, title, config, grid_x, grid_y, grid_w, grid_h, sort_order
+         FROM dashboard_widgets
+        WHERE page_key = :pageKey
+        ORDER BY sort_order, widget_id`,
+      { pageKey }
+    );
+    res.json(rows);
+  } catch (e) {
+    console.error('GET /api/dashboard-widgets error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/dashboard-widgets', authenticate, requirePermission('dashboard.edit'), async (req, res) => {
+  const { page_key, widget_type, title, config, grid_x, grid_y, grid_w, grid_h, sort_order } = req.body;
+  const widgetType = String(widget_type || '').trim();
+  if (!widgetType) return res.status(400).json({ error: 'widget_type is required' });
+  try {
+    const result = await execute(
+      `INSERT INTO dashboard_widgets
+         (page_key, widget_type, title, config, grid_x, grid_y, grid_w, grid_h, sort_order, created_by, updated_by)
+       VALUES
+         (:page_key, :widget_type, :title, :config, :grid_x, :grid_y, :grid_w, :grid_h, :sort_order, :userId, :userId)
+       RETURNING widget_id`,
+      {
+        page_key: page_key ? String(page_key) : 'dashboard',
+        widget_type: widgetType,
+        title: title ?? null,
+        config: config ?? {},
+        grid_x: Number.isFinite(Number(grid_x)) ? Number(grid_x) : 0,
+        grid_y: Number.isFinite(Number(grid_y)) ? Number(grid_y) : 0,
+        grid_w: Number.isFinite(Number(grid_w)) ? Number(grid_w) : 4,
+        grid_h: Number.isFinite(Number(grid_h)) ? Number(grid_h) : 4,
+        sort_order: Number.isFinite(Number(sort_order)) ? Number(sort_order) : 0,
+        userId: req.user?.id ?? null,
+      }
+    );
+    res.status(201).json({ success: true, widget_id: result.rows?.[0]?.WIDGET_ID ?? null });
+  } catch (e) {
+    console.error('POST /api/dashboard-widgets error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Batch position/size update after a drag or resize — react-grid-layout emits
+// the full layout array on every drag-stop/resize-stop, so this applies all
+// changed widgets in a single transaction rather than one request per widget.
+app.put('/api/dashboard-widgets/reorder', authenticate, requirePermission('dashboard.edit'), async (req, res) => {
+  const layout = Array.isArray(req.body?.layout) ? req.body.layout : null;
+  if (!layout) return res.status(400).json({ error: 'layout array is required' });
+  const conn = await getConnection();
+  if (!conn) return res.status(500).json({ error: 'DB unavailable' });
+  try {
+    for (const item of layout) {
+      const widgetId = parseInt(item.widget_id);
+      if (!Number.isInteger(widgetId)) continue;
+      await conn.execute(
+        `UPDATE dashboard_widgets
+            SET grid_x = :grid_x, grid_y = :grid_y, grid_w = :grid_w, grid_h = :grid_h,
+                sort_order = :sort_order, updated_at = NOW()
+          WHERE widget_id = :widgetId`,
+        {
+          grid_x: Number(item.grid_x) || 0,
+          grid_y: Number(item.grid_y) || 0,
+          grid_w: Number(item.grid_w) || 1,
+          grid_h: Number(item.grid_h) || 1,
+          sort_order: Number.isFinite(Number(item.sort_order)) ? Number(item.sort_order) : 0,
+          widgetId,
+        },
+        { autoCommit: false }
+      );
+    }
+    await conn.commit();
+    res.json({ success: true, updated: layout.length });
+  } catch (e) {
+    await conn.rollback().catch(() => {});
+    console.error('PUT /api/dashboard-widgets/reorder error:', e.message);
+    res.status(500).json({ error: e.message });
+  } finally {
+    await conn.close().catch(() => {});
+  }
+});
+
+app.put('/api/dashboard-widgets/:widgetId', authenticate, requirePermission('dashboard.edit'), async (req, res) => {
+  const widgetId = parseInt(req.params.widgetId);
+  if (!Number.isInteger(widgetId) || widgetId <= 0) return res.status(400).json({ error: 'Invalid widget id' });
+  const { title, config, grid_x, grid_y, grid_w, grid_h, sort_order } = req.body;
+  // Partial update: only touch fields present in the request.
+  const updates = ['updated_at = NOW()', 'updated_by = :userId'];
+  const bindsObj = { widgetId, userId: req.user?.id ?? null };
+
+  if (title !== undefined) { updates.push('title = :title'); bindsObj.title = title === '' ? null : title; }
+  if (config !== undefined) { updates.push('config = :config'); bindsObj.config = config ?? {}; }
+  if (grid_x !== undefined) { updates.push('grid_x = :grid_x'); bindsObj.grid_x = Number(grid_x) || 0; }
+  if (grid_y !== undefined) { updates.push('grid_y = :grid_y'); bindsObj.grid_y = Number(grid_y) || 0; }
+  if (grid_w !== undefined) { updates.push('grid_w = :grid_w'); bindsObj.grid_w = Number(grid_w) || 1; }
+  if (grid_h !== undefined) { updates.push('grid_h = :grid_h'); bindsObj.grid_h = Number(grid_h) || 1; }
+  if (sort_order !== undefined) { updates.push('sort_order = :sort_order'); bindsObj.sort_order = Number(sort_order) || 0; }
+
+  try {
+    const result = await execute(
+      `UPDATE dashboard_widgets SET ${updates.join(', ')} WHERE widget_id = :widgetId`,
+      bindsObj
+    );
+    if ((result.rowsAffected || 0) === 0) return res.status(404).json({ error: 'Widget not found' });
+    res.json({ success: true, updated: widgetId });
+  } catch (e) {
+    console.error('PUT /api/dashboard-widgets/:widgetId error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.delete('/api/dashboard-widgets/:widgetId', authenticate, requirePermission('dashboard.edit'), async (req, res) => {
+  const widgetId = parseInt(req.params.widgetId);
+  if (!Number.isInteger(widgetId) || widgetId <= 0) return res.status(400).json({ error: 'Invalid widget id' });
+  try {
+    const result = await execute(`DELETE FROM dashboard_widgets WHERE widget_id = :widgetId`, { widgetId });
+    if ((result.rowsAffected || 0) === 0) return res.status(404).json({ error: 'Widget not found' });
+    res.json({ success: true, deleted: widgetId });
+  } catch (e) {
+    console.error('DELETE /api/dashboard-widgets/:widgetId error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 
 // ── Startup ───────────────────────────────────────────────────────────────
 // Auto-creates the alarm_acknowledgments table and the handful of columns it
@@ -2884,8 +3539,24 @@ async function ensureAckTable() {
     await ensureDatakomNodeContainersTable();
     // Allow a project to live inside another (container/folder nesting).
     await ensureProjectParentColumn();
+    // Per-device contact info (name/phone/role of the responsible person).
+    await ensureDeviceContactColumns();
+    // fuel_level on device_actions — captures the known fuel % alongside
+    // each logged event (START/STOP/alarm), for the Events log + its export.
+    await ensureDeviceActionsFuelColumn();
     // Auto-create the page_content table backing the admin visual page editor.
     await ensurePageContentTable();
+    // Auto-create the dashboard_widgets table backing the drag-and-drop
+    // dashboard builder.
+    await ensureDashboardWidgetsTable();
+    // Auto-create the editable register catalog and seed it from the manual
+    // (only when empty) so the Registers page opens populated.
+    await ensureRegistersTable();
+    await ensureRegisterBitfieldColumns();
+    await ensureRegistersSeed();
+    await ensureRegistersTopUp();
+    // Auto-create the page_layouts table backing the visual page builder.
+    await ensurePageLayoutsTable();
     // Auto-create the system_settings + device_settings tables so the Settings
     // page persists to the DB (they used to live in the now-removed schema.sql).
     await ensureSettingsTables();
@@ -2895,6 +3566,9 @@ async function ensureAckTable() {
     // Auto-create + seed the ui_element_catalog so the Permissions editor shows
     // the full catalog of UI elements instead of the small static fallback.
     await ensureUiElementCatalog();
+    // Backfill per-element access levels (read/write/both) on existing
+    // permission→element mappings, preserving today's inferred behavior.
+    await ensurePermissionElementLevels();
     try {
       const snoozes = await getActiveSnoozes();
       for (const [deviceId, until] of snoozes) deviceSnoozes.set(deviceId, until);
@@ -2934,6 +3608,12 @@ async function ensureAckTable() {
   const _telemetryLoop = setInterval(telemetryPollTick, TELEMETRY_POLL_MS);
   _telemetryLoop.unref?.();  // don't keep the process alive just for this timer
   console.log(`[TelemetryWS] Live poll loop every ${TELEMETRY_POLL_MS}ms (set TELEMETRY_POLL_MS to tune)`);
+
+  // Evaluate Datakom cloud alarms independently of WebSocket viewers, so
+  // cloud-only devices raise alarms whether or not a browser is watching.
+  const _cloudLoop = setInterval(cloudDevicesTick, CLOUD_TICK_MS);
+  _cloudLoop.unref?.();
+  console.log(`[Cloud] Alarm evaluation loop every ${CLOUD_TICK_MS}ms`);
 
   // Start per-brand read-only data sources (e.g. Datakom Rainbow). Each adapter
   // self-gates on its own env config, so this is a no-op unless a brand's

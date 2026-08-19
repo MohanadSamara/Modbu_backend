@@ -124,17 +124,23 @@ async function getConnection() {
 }
 
 // ── Log device action ─────────────────────────────────────────────────────
-async function logDeviceAction(deviceId, actionType) {
+// fuelLevel is optional — pass it when the caller already knows the current
+// reading (e.g. an alarm firing off a live fuel check). Otherwise this falls
+// back to _lastFuelLog's most recently logged value for the device (declared
+// below; safe to reference here since this function only ever runs later, by
+// which point the whole module — including that Map — has finished loading).
+async function logDeviceAction(deviceId, actionType, fuelLevel = null) {
   const connection = await getConnection();
   if (!connection) { console.warn('[DB] Unavailable — skipping action log'); return false; }
   try {
+    const level = fuelLevel != null ? fuelLevel : (_lastFuelLog.get(deviceId)?.value ?? null);
     await connection.execute(
-      `INSERT INTO device_actions (device_id, action_type, action_time)
-       VALUES (:deviceId, :actionType, NOW())`,
-      { deviceId, actionType },
+      `INSERT INTO device_actions (device_id, action_type, action_time, fuel_level)
+       VALUES (:deviceId, :actionType, NOW(), :fuelLevel)`,
+      { deviceId, actionType, fuelLevel: level },
       { autoCommit: true }
     );
-    console.log(`[DB] Logged ${actionType} for device ${deviceId}`);
+    console.log(`[DB] Logged ${actionType} for device ${deviceId}${level != null ? ` (fuel: ${level}%)` : ''}`);
     return true;
   } catch (err) {
     console.error('[DB] logDeviceAction failed:', err.message);
@@ -245,12 +251,6 @@ async function getConsumptionRate(deviceId, windowMinutes = 60, minSamples = 2) 
 // Cache is updated immediately when we fire a new alarm via logDeviceAction.
 const _lastAlarmCache = new Map(); // `${deviceId}|${type}` -> { value, ts }
 const LAST_ALARM_CACHE_MS = 60_000; // 60s
-
-// Remembers, per (deviceId, type), whether the alarm condition was active on the
-// previous poll. Lets checkFuelAlarms fire immediately on a fresh transition
-// into the alarm state (and re-arm after a recovery) while still applying the
-// time-cooldown to a condition that merely persists.
-const _alarmActiveState = new Map(); // `${deviceId}|${type}` -> boolean
 
 async function getLastAlarm(deviceId, alarmType) {
   const cacheKey = `${deviceId}|${alarmType}`;
@@ -377,6 +377,12 @@ async function getActiveAlarms({ deviceId = null, limit = 50 } = {}) {
       time:       row.TRIGGERED_AT,
       severity:   row.SEVERITY,
       message:    row.MESSAGE,
+      // Where the alarm condition was detected: our own fuel/consumption
+      // threshold checks ('system') vs the Datakom controller's own reported
+      // alarm flags ingested by ingestCloudAlarms ('datakom'). Encoded in the
+      // alarm_type prefix (ALARM_DK_*) rather than a separate column, since
+      // the type already carries this information unambiguously.
+      source: String(row.ALARM_TYPE || '').startsWith('ALARM_DK_') ? 'datakom' : 'system',
     }));
   } catch (err) {
     console.error('[DB] getActiveAlarms failed:', err.message);
@@ -460,23 +466,24 @@ async function checkFuelAlarms(deviceId, fuelValue, thresholds, options = {}) {
   const now = Date.now();
   const cooldownMs = cooldownMinutes * 60_000;
 
-  const wasActive = (type) => _alarmActiveState.get(`${deviceId}|${type}`) === true;
-
   const maybeFire = async (type, message, extra = {}) => {
-    // Fire immediately on a fresh transition into the alarm condition (the tank
-    // just dropped below the threshold, possibly again after a recovery). Only
-    // while the condition merely persists do we apply the time-cooldown, so an
-    // accepted alarm re-appears after cooldown rather than every poll.
-    if (wasActive(type)) {
-      const last = await getLastAlarm(deviceId, type);
-      if (last && last.time) {
-        const lastMs = new Date(last.time).getTime();
-        if (now - lastMs < cooldownMs) {
-          return; // still in cooldown — skip duplicate alarm
-        }
+    // Always check the DB for a recent alarm of this type before inserting —
+    // never trust in-memory state alone to decide "this is a fresh
+    // transition, skip the cooldown". A process restart wipes any in-memory
+    // Map back to empty, which used to look identical to "first time seeing
+    // this condition" and caused an immediate re-fire regardless of how
+    // recently the same alarm had actually fired (this is what produced 90+
+    // duplicate rows for one ongoing low-fuel condition during dev restarts).
+    // The DB row itself is the only durable source of truth for "how long
+    // has it been since this alarm last fired."
+    const last = await getLastAlarm(deviceId, type);
+    if (last && last.time) {
+      const lastMs = new Date(last.time).getTime();
+      if (now - lastMs < cooldownMs) {
+        return; // still in cooldown — skip duplicate alarm
       }
     }
-    await logDeviceAction(deviceId, type);
+    await logDeviceAction(deviceId, type, fuelValue);
     // Save the alarm to the dedicated alarms table (source of truth for the
     // Active Alarms panel). Runs alongside the device_actions log write above.
     await insertAlarm(deviceId, {
@@ -543,12 +550,6 @@ async function checkFuelAlarms(deviceId, fuelValue, thresholds, options = {}) {
   if (!lowActive)         toResolve.push('ALARM_LOW_FUEL');
   if (!consumptionActive) toResolve.push('ALARM_HIGH_CONSUMPTION');
   if (toResolve.length) await resolveAlarms(deviceId, toResolve);
-
-  // Remember this poll's condition states so the next poll can detect a fresh
-  // transition (edge) vs. a persisting condition.
-  _alarmActiveState.set(`${deviceId}|ALARM_CRITICAL_FUEL`, criticalActive);
-  _alarmActiveState.set(`${deviceId}|ALARM_LOW_FUEL`, lowActive);
-  _alarmActiveState.set(`${deviceId}|ALARM_HIGH_CONSUMPTION`, consumptionActive);
 
   return { triggered, consumption };
 }
@@ -717,6 +718,40 @@ async function ensureProjectParentColumn() {
     console.log('[DB] projects.parent_id ready');
   } catch (e) {
     console.warn('[DB] ensureProjectParentColumn warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// Contact fields are always manually entered by the user — Datakom's cloud
+// tree has no concept of a responsible person, so these columns are safe to
+// backfill without touching anything the sync process manages.
+async function ensureDeviceContactColumns() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    await conn.execute(`
+      ALTER TABLE devices
+        ADD COLUMN IF NOT EXISTS contact_name  VARCHAR(150),
+        ADD COLUMN IF NOT EXISTS contact_phone VARCHAR(40),
+        ADD COLUMN IF NOT EXISTS contact_role  VARCHAR(100)
+    `);
+    console.log('[DB] devices contact columns ready');
+  } catch (e) {
+    console.warn('[DB] ensureDeviceContactColumns warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+async function ensureDeviceActionsFuelColumn() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    await conn.execute(`ALTER TABLE device_actions ADD COLUMN IF NOT EXISTS fuel_level NUMERIC(5,2)`);
+    console.log('[DB] device_actions fuel_level column ready');
+  } catch (e) {
+    console.warn('[DB] ensureDeviceActionsFuelColumn warning:', e.message);
   } finally {
     await conn.close().catch(() => {});
   }
@@ -1053,6 +1088,258 @@ async function savePageContent(overrides, userId = null, key = 'GLOBAL') {
   }
 }
 
+// ── Visual page-builder layouts ─────────────────────────────────────────────
+// One full element tree (JSON) per page_key. The backend is a dumb store here:
+// it persists and returns the tree verbatim; all tree logic lives in the
+// frontend's src/lib/pageSchema.js.
+async function ensurePageLayoutsTable() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS page_layouts (
+        page_key    VARCHAR(64) PRIMARY KEY,
+        layout_json JSONB NOT NULL,
+        updated_by  INTEGER,
+        updated_at  TIMESTAMP NOT NULL DEFAULT NOW()
+      )
+    `);
+    console.log('[DB] page_layouts table ready');
+  } catch (e) {
+    console.warn('[DB] ensurePageLayoutsTable warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// Return the stored layout tree (parsed object) for a page, or null when unset.
+async function getPageLayout(pageKey) {
+  const conn = await getConnection();
+  if (!conn) return null;
+  try {
+    const r = await conn.execute(
+      `SELECT layout_json FROM page_layouts WHERE page_key = :pageKey`,
+      { pageKey }
+    );
+    const raw = r.rows?.[0]?.LAYOUT_JSON;
+    if (raw == null) return null;
+    // pg returns JSONB already-parsed; tolerate a string just in case.
+    if (typeof raw === 'string') { try { return JSON.parse(raw); } catch { return null; } }
+    return raw;
+  } catch (e) {
+    console.warn('[DB] getPageLayout failed:', e.message);
+    return null;
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// Upsert a page's full layout tree. `tree` is a plain object; stored as JSONB.
+async function savePageLayout(pageKey, tree, userId = null) {
+  const conn = await getConnection();
+  if (!conn) return false;
+  try {
+    const json = JSON.stringify(tree ?? {});
+    await conn.execute(
+      `INSERT INTO page_layouts (page_key, layout_json, updated_by)
+       VALUES (:pageKey, :json, :userId)
+       ON CONFLICT (page_key) DO UPDATE
+         SET layout_json = EXCLUDED.layout_json,
+             updated_by  = EXCLUDED.updated_by,
+             updated_at  = NOW()`,
+      { pageKey, json, userId },
+      { autoCommit: true }
+    );
+    return true;
+  } catch (e) {
+    console.warn('[DB] savePageLayout failed:', e.message);
+    return false;
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// ── Dashboard widget builder ───────────────────────────────────────────────
+// One row per widget instance on a page. page_key scopes widgets to a page
+// ('dashboard' today) so this table can back other pages later without a
+// schema change — see docs/database.md.
+async function ensureDashboardWidgetsTable() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS dashboard_widgets (
+        widget_id    INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        page_key     VARCHAR(64)  NOT NULL DEFAULT 'dashboard',
+        widget_type  VARCHAR(64)  NOT NULL,
+        title        VARCHAR(150),
+        config       JSONB NOT NULL DEFAULT '{}',
+        grid_x       INTEGER NOT NULL DEFAULT 0,
+        grid_y       INTEGER NOT NULL DEFAULT 0,
+        grid_w       INTEGER NOT NULL DEFAULT 4,
+        grid_h       INTEGER NOT NULL DEFAULT 4,
+        sort_order   INTEGER NOT NULL DEFAULT 0,
+        created_by   INTEGER,
+        created_at   TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_by   INTEGER,
+        updated_at   TIMESTAMP NOT NULL DEFAULT NOW()
+      )
+    `);
+    await conn.execute(`CREATE INDEX IF NOT EXISTS idx_dashboard_widgets_page ON dashboard_widgets(page_key)`);
+    console.log('[DB] dashboard_widgets table ready');
+  } catch (e) {
+    console.warn('[DB] ensureDashboardWidgetsTable warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// ── Register catalog (Registers page) ──────────────────────────────────────
+// Editable, DB-backed replacement for the old hardcoded register list. Each
+// row carries a Modbus address and an optional Datakom cloud address so live
+// values resolve on either carrier. See shared/registers-seed.js.
+async function ensureRegistersTable() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS registers (
+        register_id     INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        name            VARCHAR(150) NOT NULL,
+        modbus_address  INTEGER,
+        datakom_address INTEGER,
+        data_size       VARCHAR(8)  NOT NULL DEFAULT '16bit',
+        signed          BOOLEAN     NOT NULL DEFAULT false,
+        scale           NUMERIC     NOT NULL DEFAULT 1,
+        unit            VARCHAR(24),
+        access          VARCHAR(4)  NOT NULL DEFAULT 'R',
+        category        VARCHAR(64),
+        description     TEXT,
+        sort_order      INTEGER     NOT NULL DEFAULT 0,
+        enabled         BOOLEAN     NOT NULL DEFAULT true,
+        word_count      INTEGER,
+        bit_labels      JSONB,
+        created_at      TIMESTAMP   NOT NULL DEFAULT NOW(),
+        updated_at      TIMESTAMP   NOT NULL DEFAULT NOW(),
+        created_by      INTEGER,
+        updated_by      INTEGER
+      )
+    `);
+    await conn.execute(`CREATE INDEX IF NOT EXISTS idx_registers_sort ON registers(sort_order, register_id)`);
+    console.log('[DB] registers table ready');
+  } catch (e) {
+    console.warn('[DB] ensureRegistersTable warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// Self-heal for a registers table that already existed before bitfield
+// support was added (word_count/bit_labels weren't in the original CREATE).
+async function ensureRegisterBitfieldColumns() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    await conn.execute(`
+      ALTER TABLE registers
+        ADD COLUMN IF NOT EXISTS word_count INTEGER,
+        ADD COLUMN IF NOT EXISTS bit_labels JSONB
+    `);
+    console.log('[DB] registers bitfield columns ready');
+  } catch (e) {
+    console.warn('[DB] ensureRegisterBitfieldColumns warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// Seed the register catalog from shared/registers-seed.js, but only when the
+// table is empty — never overwrites the user's own edits/additions.
+async function ensureRegistersSeed() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    const countRes = await conn.execute(`SELECT COUNT(*) AS n FROM registers`);
+    const n = Number(countRes.rows?.[0]?.N ?? 0);
+    if (n > 0) return; // already populated (seed or user data) — leave it alone
+
+    const { REGISTERS_SEED } = require('./shared/registers-seed');
+    for (const r of REGISTERS_SEED) {
+      await conn.execute(
+        `INSERT INTO registers
+           (name, modbus_address, datakom_address, data_size, signed, scale, unit, access, category, sort_order, word_count, bit_labels)
+         VALUES
+           (:name, :modbus_address, :datakom_address, :data_size, :signed, :scale, :unit, :access, :category, :sort_order, :word_count, :bit_labels)`,
+        {
+          name: r.name,
+          modbus_address: r.modbus_address ?? null,
+          datakom_address: r.datakom_address ?? null,
+          data_size: r.data_size ?? '16bit',
+          signed: !!r.signed,
+          scale: r.scale ?? 1,
+          unit: r.unit ?? null,
+          access: r.access ?? 'R',
+          category: r.category ?? null,
+          sort_order: r.sort_order ?? 0,
+          word_count: r.word_count ?? null,
+          bit_labels: r.bit_labels ?? null,
+        },
+        { autoCommit: true }
+      );
+    }
+    console.log(`[DB] registers seeded (${REGISTERS_SEED.length} rows)`);
+  } catch (e) {
+    console.warn('[DB] ensureRegistersSeed warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+// Add specific seed rows that were introduced AFTER the initial seed already
+// ran (e.g. this dev DB was seeded before bitfield alarm registers existed).
+// Only inserts rows whose name isn't already present — never touches existing
+// rows, so user edits/renames are untouched. Matches by name since these
+// registers have no natural business key beyond that.
+async function ensureRegistersTopUp() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    const { REGISTERS_SEED } = require('./shared/registers-seed');
+    const existing = await conn.execute(`SELECT name FROM registers`);
+    const existingNames = new Set((existing.rows || []).map((r) => r.NAME));
+    const missing = REGISTERS_SEED.filter((r) => !existingNames.has(r.name));
+    if (missing.length === 0) return;
+    for (const r of missing) {
+      await conn.execute(
+        `INSERT INTO registers
+           (name, modbus_address, datakom_address, data_size, signed, scale, unit, access, category, sort_order, word_count, bit_labels)
+         VALUES
+           (:name, :modbus_address, :datakom_address, :data_size, :signed, :scale, :unit, :access, :category, :sort_order, :word_count, :bit_labels)`,
+        {
+          name: r.name,
+          modbus_address: r.modbus_address ?? null,
+          datakom_address: r.datakom_address ?? null,
+          data_size: r.data_size ?? '16bit',
+          signed: !!r.signed,
+          scale: r.scale ?? 1,
+          unit: r.unit ?? null,
+          access: r.access ?? 'R',
+          category: r.category ?? null,
+          sort_order: r.sort_order ?? 0,
+          word_count: r.word_count ?? null,
+          bit_labels: r.bit_labels ?? null,
+        },
+        { autoCommit: true }
+      );
+    }
+    console.log(`[DB] registers top-up: added ${missing.length} new catalog row(s)`);
+  } catch (e) {
+    console.warn('[DB] ensureRegistersTopUp warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
 // ── Settings tables (system-wide + per-device) ────────────────────────────
 // These back GET/PUT /api/settings and /api/device-settings. Auto-created here
 // (idempotently) so saving settings persists even on a DB where the initial
@@ -1214,6 +1501,35 @@ async function ensureUiElementCatalog() {
   }
 }
 
+// Self-heal for a permission_ui_elements table that already existed before
+// per-element access levels were added. Backfill preserves EXACTLY today's
+// inferred behavior (a mapping owned by a `.read` permission becomes 'read',
+// everything else stays 'write') so no canUseElement() check changes result
+// until an admin explicitly edits a mapping via the Permissions page.
+async function ensurePermissionElementLevels() {
+  const conn = await getConnection();
+  if (!conn) return;
+  try {
+    await conn.execute(`
+      ALTER TABLE permission_ui_elements
+        ADD COLUMN IF NOT EXISTS access_level VARCHAR(8) NOT NULL DEFAULT 'write'
+    `);
+    const r = await conn.execute(`
+      UPDATE permission_ui_elements pue
+         SET access_level = 'read'
+        FROM permissions p
+       WHERE p.permission_key = pue.permission_key
+         AND p.permission_key LIKE '%.read'
+         AND pue.access_level = 'write'
+    `);
+    console.log(`[DB] permission_ui_elements access_level ready (${r.rowsAffected || 0} row(s) backfilled to 'read')`);
+  } catch (e) {
+    console.warn('[DB] ensurePermissionElementLevels warning:', e.message);
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
 // ── Restore default permissions ───────────────────────────────────────────
 // Deletes every custom permission key, restores the built-in ones to their
 // canonical definition, and rebuilds the default permission → UI-element
@@ -1338,9 +1654,18 @@ module.exports = {
   closePool,
   getConnection,
   ensurePageContentTable,
+  ensureDashboardWidgetsTable,
+  ensureRegistersTable,
+  ensureRegisterBitfieldColumns,
+  ensureRegistersSeed,
+  ensureRegistersTopUp,
+  ensurePageLayoutsTable,
+  getPageLayout,
+  savePageLayout,
   ensureSettingsTables,
   ensureRbacSeed,
   ensureUiElementCatalog,
+  ensurePermissionElementLevels,
   restoreDefaultPermissions,
   restoreDefaultRolePermissions,
   getPageContent,
@@ -1369,5 +1694,7 @@ module.exports = {
   getSystemSetting,
   setSystemSetting,
   ensureProjectParentColumn,
+  ensureDeviceContactColumns,
+  ensureDeviceActionsFuelColumn,
   projectParentWouldCycle,
 };

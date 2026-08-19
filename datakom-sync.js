@@ -113,6 +113,9 @@ async function createLocation(conn, summary, { nodeKey, name, projectId, parentL
   return id;
 }
 
+// Contact fields (contact_name/contact_phone/contact_role) are intentionally
+// never set here — Datakom's cloud tree has no concept of a responsible
+// person, so those columns stay whatever the user entered manually.
 async function createDevice(conn, summary, nextDeviceId, dev, locationId, brandId) {
   const deviceId = nextDeviceId();
   const name = (dev.sid && String(dev.sid).trim()) || `Datakom ${dev.did}`;
@@ -230,7 +233,15 @@ async function runSync() {
         const id = await resolve(`folder:${cname}`, 'project', liveProjects, () =>
           createProject(conn, summary, { nodeKey: `folder:${cname}`, name: cname, brandId: null, parentId: null }));
         if (id != null) containerProjectIdByName.set(cname, id);
-      } catch (e) { summary.errors.push(`folder '${cname}': ${e.message}`); }
+      } catch (e) {
+        // A failed statement leaves Postgres's transaction aborted until a
+        // ROLLBACK — without this, every later q()/execute() on this shared
+        // connection throws "current transaction is aborted" instead of the
+        // real error, and insertWithNameFallback's retry-on-collision never
+        // gets a clean transaction to retry in.
+        await conn.rollback().catch(() => {});
+        summary.errors.push(`folder '${cname}': ${e.message}`);
+      }
     }
 
     // 2) Walk the cloud tree.
@@ -257,7 +268,10 @@ async function runSync() {
               locationIdByNode.set(child.id, locId);
               await walkChildren(child.children, locId);
             }
-          } catch (e) { summary.errors.push(`node ${child.id} '${child.name}': ${e.message}`); }
+          } catch (e) {
+            await conn.rollback().catch(() => {});
+            summary.errors.push(`node ${child.id} '${child.name}': ${e.message}`);
+          }
         }
       };
       await walkChildren(root.children, rootLocId);
@@ -265,7 +279,10 @@ async function runSync() {
 
     for (const root of tree.roots || []) {
       try { await importRoot(root); }
-      catch (e) { summary.errors.push(`root ${root.id} '${root.name}': ${e.message}`); }
+      catch (e) {
+        await conn.rollback().catch(() => {});
+        summary.errors.push(`root ${root.id} '${root.name}': ${e.message}`);
+      }
     }
 
     // 3) Ungrouped bucket (only when there are ungrouped devices).
@@ -278,7 +295,10 @@ async function runSync() {
           ungroupedLocId = await resolve('ungrouped', 'location', liveLocations, () =>
             createLocation(conn, summary, { nodeKey: 'ungrouped', name: 'Ungrouped', projectId: upId, parentLocationId: null }));
         }
-      } catch (e) { summary.errors.push(`ungrouped: ${e.message}`); }
+      } catch (e) {
+        await conn.rollback().catch(() => {});
+        summary.errors.push(`ungrouped: ${e.message}`);
+      }
     }
 
     // 4) Devices.

@@ -643,11 +643,12 @@ router.delete('/permission-endpoints/:endpointId', requirePermission('user.assig
 router.get('/ui-elements', async (_req, res) => {
   try {
     const rows = await query(
-      `SELECT element_id, permission_key FROM permission_ui_elements`
+      `SELECT element_id, permission_key, access_level FROM permission_ui_elements`
     );
     res.json(rows.map(r => ({
       elementId: r.ELEMENT_ID,
       permissionKey: r.PERMISSION_KEY,
+      accessLevel: r.ACCESS_LEVEL || 'write',
     })));
   } catch (e) {
     // If the table doesn't exist yet, behave as "no mappings".
@@ -725,27 +726,35 @@ router.delete('/ui-element-catalog/:id', requirePermission('user.assign_role'), 
   }
 });
 
-// GET /api/permissions/:id/elements — element ids this permission covers.
+// GET /api/permissions/:id/elements — elements this permission covers, with
+// the access level (read/write/both) granted for each one. A permission can
+// grant different levels to different elements — e.g. `device.write` might
+// only need to READ the "device.datakom_did" field while fully controlling
+// "device.edit".
 router.get('/permissions/:id/elements', requirePermission('user.read'), async (req, res) => {
   const id = parseInt(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid permission id' });
   try {
     const rows = await query(
-      `SELECT m.element_id
+      `SELECT m.element_id, m.access_level
          FROM permission_ui_elements m
          JOIN permissions p ON p.permission_key = m.permission_key
         WHERE p.permission_id = :id
         ORDER BY m.element_id`,
       { id }
     );
-    res.json(rows.map(r => r.ELEMENT_ID));
+    res.json(rows.map(r => ({ elementId: r.ELEMENT_ID, accessLevel: r.ACCESS_LEVEL || 'write' })));
   } catch (e) {
     if (isMissingTable(e)) return res.json([]);
     res.status(500).json({ error: e.message });
   }
 });
 
-// POST /api/permissions/:id/elements { elementId } — cover an element.
+// POST /api/permissions/:id/elements { elementId, accessLevel? } — cover an
+// element at the given level ('read' | 'write' | 'both', default 'write').
+// Upserts: calling again for an already-covered element just changes its
+// level, so the UI doesn't need a separate PUT route.
+const ELEMENT_ACCESS_LEVELS = new Set(['read', 'write', 'both']);
 router.post('/permissions/:id/elements', requirePermission('user.assign_role'), async (req, res) => {
   const id = parseInt(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid permission id' });
@@ -753,6 +762,7 @@ router.post('/permissions/:id/elements', requirePermission('user.assign_role'), 
   if (!elementId || elementId.length > 60 || !/^[a-z][a-z0-9_.]*$/i.test(elementId)) {
     return res.status(400).json({ error: 'Invalid elementId' });
   }
+  const accessLevel = ELEMENT_ACCESS_LEVELS.has(req.body?.accessLevel) ? req.body.accessLevel : 'write';
   try {
     const keyRows = await query(
       `SELECT permission_key FROM permissions WHERE permission_id = :id`,
@@ -760,10 +770,10 @@ router.post('/permissions/:id/elements', requirePermission('user.assign_role'), 
     );
     if (!keyRows.length) return res.status(404).json({ error: 'Permission not found' });
     await execute(
-      `INSERT INTO permission_ui_elements (permission_key, element_id)
-       VALUES (:k, :e)
-       ON CONFLICT (permission_key, element_id) DO NOTHING`,
-      { k: keyRows[0].PERMISSION_KEY, e: elementId }
+      `INSERT INTO permission_ui_elements (permission_key, element_id, access_level)
+       VALUES (:k, :e, :lvl)
+       ON CONFLICT (permission_key, element_id) DO UPDATE SET access_level = EXCLUDED.access_level`,
+      { k: keyRows[0].PERMISSION_KEY, e: elementId, lvl: accessLevel }
     );
     res.status(201).json({ success: true });
   } catch (e) {

@@ -51,6 +51,12 @@ Columns referenced in queries: `device_id` (PK), `device_name`, `device_ip`, `de
 device id when linked), `status`, `last_seen`. Modbus connect/read/control all resolve their
 target from this row (`getDeviceConfig` in `modbus_connect.js`).
 
+`contact_name`, `contact_phone`, `contact_role` (added by
+`migrations/2026-08-device-contact-fields.sql`) hold the name/phone/title of the person
+responsible for the device. These are always manually entered — Datakom cloud sync
+(`datakom-sync.js`) never reads or writes them, the same way it never touches anything except
+`datakom_did` and a one-time GPS backfill.
+
 ### `projects` / `locations`
 `id` (PK), `name`, `description`, `address` (locations), `project_id`, `parent_id`,
 `created_at`, `updated_at`, plus `brand_id` + `method` on `projects`.
@@ -120,6 +126,33 @@ updated_by   NUMBER
 updated_at   TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL
 ```
 Backs the in-app page editor (`PUT /api/page-content`).
+
+### `registers` — `ensureRegistersTable` / `ensureRegistersSeed` (`db.js`)
+```
+register_id     INTEGER PK (identity)
+name            VARCHAR(150) NOT NULL
+modbus_address  INTEGER          -- holding-register number (Modbus function 3)
+datakom_address INTEGER          -- Datakom cloud parameter address (nullable)
+data_size       VARCHAR(8)       -- '16bit' | '32bit'
+signed          BOOLEAN
+scale           NUMERIC          -- real value = raw / scale (manual coeff "x10" → 10)
+unit            VARCHAR(24)
+access          VARCHAR(4)       -- 'R' | 'RW'
+category        VARCHAR(64)
+description     TEXT
+sort_order      INTEGER
+enabled         BOOLEAN
+created_at / updated_at / created_by / updated_by
+```
+Editable register catalog behind the **Registers page** (`GET/POST/PUT/DELETE /api/registers`,
+gated by `register.read` / `register.write`). One global catalog shared by all devices.
+
+**Dual-address model:** Modbus TCP and the Datakom cloud expose the same quantity at *different*
+addresses (e.g. fuel = Modbus reg `10363` vs Datakom cloud addr `247`). `GET /api/registers/live?device_id=`
+resolves each register's current value by `modbus_address` when the device has a live Modbus
+connection, otherwise by `datakom_address` against the Datakom cloud feed — so live values work on
+either carrier. The catalog is seeded on first run (only when empty) from `shared/registers-seed.js`,
+a hand-verified subset of the D-300/500/700 Modbus Application Manual.
 
 ### `ui_element_catalog` — `ensureUiElementCatalog` (`db.js:1389`)
 ```
